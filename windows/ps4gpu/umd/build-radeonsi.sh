@@ -49,7 +49,8 @@ done
 mkdir -p "$OUT"
 INC="$XWIN/crt/include $XWIN/sdk/include/ucrt $XWIN/sdk/include/um $XWIN/sdk/include/shared $XWIN/sdk/include/winrt $WDKI/um $WDKI/shared"
 LIB="$XWIN/crt/lib/$LA $XWIN/sdk/lib/ucrt/$LA $XWIN/sdk/lib/um/$LA"
-cargs() { printf "'--target=$TRIPLE', '-fms-compatibility-version=19.40', '/FI%s', " "$HERE/compat/clangcl-msvc-intrin.h"; for d in $INC; do printf "'/imsvc', '%s', " "$d"; done; }
+# Mesa's 32-bit _fxsave intrinsic requires the FXSR target feature.
+cargs() { printf "'--target=$TRIPLE', '-fms-compatibility-version=19.40', '/FI%s', " "$HERE/compat/clangcl-msvc-intrin.h"; for d in $INC; do printf "'/imsvc', '%s', " "$d"; done; if [ "$ARCH" = x86 ]; then printf "'/clang:-mfxsr', "; fi; }
 largs() { printf "'/ignore:4099', "; for d in $LIB; do printf "'/libpath:%s', " "$d"; done; }
 cat > "$OUT/cross.ini" <<INI
 [binaries]
