@@ -34,7 +34,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y clang lld-20 llvm python3-venv ninja-build bison flex pkg-config \
+          sudo apt-get install -y clang-20 lld-20 llvm python3-venv ninja-build bison flex pkg-config \
             g++-mingw-w64-x86-64-posix g++-mingw-w64-i686-posix mingw-w64-tools glslang-tools
           echo "$(llvm-config --bindir)" >> "$GITHUB_PATH"
           echo "/usr/lib/llvm-20/bin" >> "$GITHUB_PATH"
