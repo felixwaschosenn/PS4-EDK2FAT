@@ -1,0 +1,207 @@
+name: windows-drivers
+
+on:
+  workflow_dispatch:
+    inputs:
+      accept_sdk_terms:
+        description: I accept the Microsoft SDK and CRT terms required by xwin for the GPU build
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  WDK_VER: '10.0.26100.6584'
+
+jobs:
+  # ci-build.sh cross-compiles the kernel driver and the x86/x64 graphics DLLs on Linux.
+  gpu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Check xwin license acknowledgement
+        if: inputs.accept_sdk_terms != true
+        run: |
+          echo '::error::The GPU build requires acceptance of the Microsoft SDK and CRT terms.'
+          exit 1
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Prepare the Linux cross compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm python3-venv ninja-build bison flex pkg-config \
+            g++-mingw-w64-x86-64-posix g++-mingw-w64-i686-posix mingw-w64-tools glslang-tools
+          echo "$(llvm-config --bindir)" >> "$GITHUB_PATH"
+          df -h "$HOME"
+
+      # ci-build.sh reads ~/dev/wdk before setting its private HOME. Both jobs use the same kit.
+      - &install_kits
+        name: Install WDK and SDK from NuGet
+        shell: python
+        run: |
+          import os, subprocess, zipfile
+          from pathlib import Path
+
+          root = Path.home() / 'dev' / 'wdk'
+          version = os.environ['WDK_VER']
+          for package in ('microsoft.windows.wdk.x64', 'microsoft.windows.sdk.cpp'):
+              url = f'https://api.nuget.org/v3-flatcontainer/{package}/{version}/{package}.{version}.nupkg'
+              archive = Path(os.environ['RUNNER_TEMP']) / (package + '.zip')
+              subprocess.run(['curl', '-fsSL', '--retry', '4', '-o', str(archive), url], check=True)
+              with zipfile.ZipFile(archive) as files:
+                  files.extractall(root / package)
+              archive.unlink()
+              for kind in ('Include', 'Lib'):
+                  folder = root / package / 'c' / kind
+                  if not folder.exists() and folder.with_name(kind.lower()).is_dir():
+                      folder.with_name(kind.lower()).rename(folder)
+                  target = folder / '10.0.26100.0'
+                  if folder.is_dir() and not target.exists():
+                      source, = folder.glob('10.*')
+                      source.rename(target)
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as env:
+              print('WDK=' + root.as_posix(), file=env)
+
+      - name: Prepare case-sensitive headers and import libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          kit="$WDK/microsoft.windows.wdk.x64/c"
+          inc="$kit/Include/10.0.26100.0"
+          sdk="$WDK/microsoft.windows.sdk.cpp/c/Include/10.0.26100.0"
+          python3 windows/tools/wdk-fixcase.py "$inc"/{km,km/crt,shared,um} "$sdk"/{shared,um,ucrt}
+          for file in "$kit"/Lib/10.0.26100.0/km/x64/*; do
+            lower=$(basename "$file" | tr '[:upper:]' '[:lower:]')
+            alias_path="$(dirname "$file")/$lower"
+            if [[ ! -e "$alias_path" ]]; then ln -s "$file" "$alias_path"; fi
+          done
+          test -f "$inc/km/dispmprt.h"
+          clang-cl --version
+          lld-link --version
+
+      - name: Build Liverpool GPU package with the checked-out patch
+        working-directory: windows/ps4gpu
+        shell: bash
+        run: |
+          set -euo pipefail
+          for id in 9922 9920 9923; do
+            grep -Fq "0x${id}1002ul" patches/ps4-liverpool.patch
+          done
+          bash ci-build.sh
+          test -s out/package/ps4gpu.sys
+          test -z "$(find out/package -iname '*.bin' -o -iname '*.cat')"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ps4gpu-unsigned
+          path: windows/ps4gpu/out/package/
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+
+  windows-drivers:
+    needs: gpu
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - *install_kits
+      - name: Build Windows drivers and pin the packaged Marvell firmware
+        shell: bash
+        env:
+          REQUIRE_FW_PIN: '1'
+        run: |
+          set -euo pipefail
+          export PATH="/c/Program Files/LLVM/bin:$PATH"
+          clang-cl --version
+          lld-link --version
+          # Keep Git Bash scripts executable with LF even on an autocrlf checkout.
+          sed -i 's/\r$//' windows/{ps4gbe,ps4sdio,ps4wdi,ps4wlan,ps4cks}/build.sh windows/ps4wlan/fixcase.sh
+          mkdir -p fw
+          base=https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main
+          curl -fsSL --retry 4 -o fw/sd8897_uapsta.bin "$base/mrvl/sd8897_uapsta.bin"
+          curl -fsSL --retry 4 -o fw/LICENCE.Marvell "$base/LICENSES/LICENCE.Marvell"
+          test "$(wc -c < fw/sd8897_uapsta.bin)" -gt 65536
+          test -s fw/LICENCE.Marvell
+          export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
+          windows/ps4gbe/build.sh
+          FW="$PWD/fw/sd8897_uapsta.bin" windows/ps4sdio/build.sh
+          windows/ps4wdi/build.sh
+          windows/ps4wlan/fixcase.sh
+          windows/ps4wlan/build.sh
+          windows/ps4cks/build.sh
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ps4gpu-unsigned
+          path: windows/ps4gpu/out/package
+      - name: Validate GPU files and assemble the unsigned release layout
+        shell: python
+        run: |
+          from pathlib import Path
+          from shutil import copy2, copytree
+          import re
+
+          gpu = Path('windows/ps4gpu/out/package')
+          inf = (gpu / 'ps4gpu.inf').read_text(encoding='utf-8')
+          for device in ('9922', '9920', '9923'):
+              if not re.search(r'(?im)^%DeviceName%\s*=\s*Ps4Gpu_Install,\s*PCI\\VEN_1002&DEV_' + device + r'\s*$', inf):
+                  raise ValueError(f'Missing PCI ID 1002:{device} in generated INF')
+          for script in ('install.ps1', 'set-stage.ps1'):
+              if 'DEV_992[023]' not in (gpu / script).read_text(encoding='utf-8-sig'):
+                  raise ValueError(f'Missing Liverpool device detection in {script}')
+          if any(p.suffix.lower() in ('.cat', '.bin') for p in gpu.rglob('*')):
+              raise ValueError('Unexpected catalog or GPU firmware')
+          section = inf.split('[Ps4Gpu_Files]', 1)[1].split('\n[', 1)[0]
+          required = {'ps4gpu.sys', 'install.cmd', 'set-stage.cmd', 'ps4hda.inf'}
+          required.update(line.strip() for line in section.splitlines()
+                          if line.strip() and not line.lstrip().startswith(';'))
+          for name in sorted(required):
+              if not (gpu / name).is_file() or not (gpu / name).stat().st_size:
+                  raise ValueError(f'Missing GPU component {name}')
+
+          dest = Path('PS4-Windows-Drivers')
+          for name in ('ps4gbe', 'ps4sdio', 'ps4wdi', 'ps4wlan'):
+              src = Path('windows') / name
+              folder = dest / name
+              folder.mkdir(parents=True)
+              for file in (f'out/{name}.sys', f'{name}.inf', 'install.ps1', 'install.cmd'):
+                  copy2(src / file, folder)
+          copy2('fw/sd8897_uapsta.bin', dest / 'ps4sdio')
+          copy2('fw/LICENCE.Marvell', dest / 'ps4sdio')
+          copy2('windows/licenses/GPL-2.0.txt', dest / 'ps4gbe')
+          (dest / 'tools').mkdir()
+          for tool in ('Check-PS4SDIO.ps1', 'testsign.cmd', 'wu-pause.cmd', 'wu-resume.cmd'):
+              copy2(Path('windows/tools') / tool, dest / 'tools')
+          (dest / 'installer').mkdir()
+          copy2('windows/installer/autounattend.xml', dest / 'installer')
+          copy2('docs/windows-install.md', dest / 'README.md')
+          copy2('THIRD-PARTY.md', dest)
+          copytree(gpu, dest / 'ps4gpu')
+
+      - name: Archive and verify SHA256SUMS-windows
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          python -m zipfile -c out/PS4-Windows-Drivers.zip PS4-Windows-Drivers
+          cd out
+          python -m zipfile -t PS4-Windows-Drivers.zip
+          sha256sum PS4-Windows-Drivers.zip > SHA256SUMS-windows
+          sha256sum -c SHA256SUMS-windows
+      - name: Publish Windows driver bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: PS4-Windows-Drivers
+          path: |
+            out/PS4-Windows-Drivers.zip
+            out/SHA256SUMS-windows
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
