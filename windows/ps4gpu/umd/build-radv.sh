@@ -74,7 +74,8 @@ LIB="$XWIN/crt/lib/$LA $XWIN/sdk/lib/ucrt/$LA $XWIN/sdk/lib/um/$LA"
 # ps4-radv5 maps the lower-case _interlocked* forms itself (u_atomic.h): the compat header would redefine them.
 # stdlib.h: radv_wddm2_caps.c calls getenv/strtoul without it, an error on clang 16 and later.
 if [ "${HOSTED:-0}" = 1 ]; then FI="'/FI$HERE/compat/hosted-stdlib.h', "; else FI="'/FI${INTRIN:-$HERE/compat/clangcl-msvc-intrin.h}', "; fi
-cargs() { printf "'--target=$TRIPLE', '-fms-compatibility-version=19.40', %s" "$FI"; for d in $INC; do printf "'/imsvc', '%s', " "$d"; done; }
+# Mesa's 32-bit _fxsave intrinsic requires the FXSR target feature.
+cargs() { printf "'--target=$TRIPLE', '-fms-compatibility-version=19.40', %s" "$FI"; for d in $INC; do printf "'/imsvc', '%s', " "$d"; done; if [ "$ARCH" = x86 ]; then printf "'/clang:-mfxsr', "; fi; }
 largs() { for d in $LIB; do printf "'/libpath:%s', " "$d"; done; }
 cat > "$OUT/cross$SFX.ini" <<INI
 [binaries]
